@@ -1,1 +1,63 @@
+# Project notes / analysis
 AI_AGENT_ANALYSIS.md
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Logs & temporary files
+*.log
+*.log.*
+logs/
+*.pid
+*.tmp
+*.temp
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Python cache, build, and test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+develop-eggs/
+eggs/
+.eggs/
+*.egg-info/
+*.egg
+.installed.cfg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.cache/
+
+# IDEs & editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Node / frontend dependencies (if added later)
+node_modules/
+
