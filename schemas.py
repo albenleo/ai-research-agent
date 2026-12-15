@@ -1,12 +1,19 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from validation import validate_topic
 
 
 class ChatRequest(BaseModel):
     message: str = Field(
         ..., min_length=1, description="User research topic or prompt."
     )
+
+    @field_validator("message")
+    @classmethod
+    def check_message(cls, value: str) -> str:
+        return validate_topic(value)
 
 
 class ChatResponse(BaseModel):

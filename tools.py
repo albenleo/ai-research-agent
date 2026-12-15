@@ -1,56 +1,97 @@
+from contextvars import ContextVar
 import json
-import os
-from pathlib import Path
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-import requests
 from bs4 import BeautifulSoup
-from dotenv import load_dotenv
-from openai import OpenAI
+import requests
 
-load_dotenv(Path(__file__).with_name(".env"))
+from config import HTTP_TIMEOUT, MAX_RETRIES
+from llm import call_llm
+from logger import logger
+from validation import validate_url
 
-MODEL = os.getenv("MODEL")
-TIMEOUT = int(os.getenv("TIMEOUT", "60"))
-MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
-
-client = OpenAI(
-    base_url=os.getenv("BASE_URL"),
-    api_key=os.getenv("API_KEY"),
-    timeout=TIMEOUT,
-    max_retries=MAX_RETRIES,
+_DEFAULT_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+_RESEARCH_NOTES_VAR: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "research_notes", default=None
 )
 
-_RESEARCH_NOTES: list[dict[str, Any]] = []
+
+def _get_notes_store() -> list[dict[str, Any]]:
+    """Return the context-local research notes list, initializing if needed."""
+    notes = _RESEARCH_NOTES_VAR.get()
+    if notes is None:
+        notes = []
+        _RESEARCH_NOTES_VAR.set(notes)
+    return notes
 
 
 def clear_research_notes() -> None:
-    """Clear memory store before starting a new research run."""
-    global _RESEARCH_NOTES
-    _RESEARCH_NOTES.clear()
+    """Initialize a fresh research notes store for the current execution context."""
+    _RESEARCH_NOTES_VAR.set([])
+
+
+def _http_get_with_retry(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+) -> requests.Response:
+    """Perform an HTTP GET request with configured timeout, retries, and logging."""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            logger.debug("HTTP GET attempt %d/%d: %s", attempt, MAX_RETRIES, url)
+            response = requests.get(
+                url,
+                params=params,
+                headers=_DEFAULT_HEADERS,
+                timeout=HTTP_TIMEOUT,
+            )
+            response.raise_for_status()
+            return response
+        except requests.exceptions.RequestException as err:
+            logger.warning(
+                "HTTP GET failed on attempt %d/%d for %s: %s",
+                attempt,
+                MAX_RETRIES,
+                url,
+                err,
+            )
+            if attempt == MAX_RETRIES:
+                raise
+            time.sleep(attempt)
+
+    raise requests.exceptions.RequestException(f"Failed to fetch {url}")
+
+
+def _unwrap_duckduckgo_url(raw_url: str) -> str:
+    """Resolve DuckDuckGo redirect links to their target URL when present."""
+    parsed = urlparse(raw_url)
+    if "duckduckgo.com" in parsed.netloc:
+        qs = parse_qs(parsed.query)
+        return qs.get("uddg", [raw_url])[0]
+    return raw_url
 
 
 def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     """Search the web using DuckDuckGo HTML UI."""
     try:
-        max_results = int(max_results)
+        max_results = max(1, int(max_results))
     except (ValueError, TypeError):
         max_results = 5
 
+    logger.info("Searching web for query=%r (max_results=%d)", query, max_results)
     try:
-        response = requests.get(
+        response = _http_get_with_retry(
             "https://html.duckduckgo.com/html/",
             params={"q": query},
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            timeout=15,
         )
-        response.raise_for_status()
     except requests.exceptions.RequestException as err:
+        logger.error("Web search failed for query=%r: %s", query, err)
         return [{"error": f"Failed to perform search: {err!s}"}]
 
     soup = BeautifulSoup(response.text, "html.parser")
-    results = []
+    results: list[dict[str, str]] = []
 
     for result in soup.select(".result")[:max_results]:
         title_elem = result.select_one(".result__title")
@@ -61,13 +102,7 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
             continue
 
         raw_url = link_elem.get("href", "")
-        parsed = urlparse(raw_url)
-
-        if "duckduckgo.com" in parsed.netloc:
-            qs = parse_qs(parsed.query)
-            clean_url = qs.get("uddg", [raw_url])[0]
-        else:
-            clean_url = raw_url
+        clean_url = _unwrap_duckduckgo_url(raw_url)
 
         results.append(
             {
@@ -79,29 +114,25 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
             }
         )
 
+    logger.info("Web search returned %d results", len(results))
     return results
 
 
 def read_webpage(url: str) -> str:
     """Extract body text from a URL."""
-    if url.startswith("//"):
-        url = "https:" + url
-
-    parsed_url = urlparse(url)
-    if "duckduckgo.com" in parsed_url.netloc:
-        params = parse_qs(parsed_url.query)
-        if "uddg" in params:
-            url = params["uddg"][0]
-
+    target_url = _unwrap_duckduckgo_url(url)
     try:
-        response = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            timeout=15,
-        )
-        response.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        return f"Error downloading page {url}: {e!s}"
+        target_url = validate_url(target_url)
+    except ValueError as err:
+        logger.warning("Rejected invalid URL %r: %s", url, err)
+        return f"Invalid URL {url}: {err!s}"
+
+    logger.info("Reading webpage: %s", target_url)
+    try:
+        response = _http_get_with_retry(target_url)
+    except requests.exceptions.RequestException as err:
+        logger.error("Failed to download webpage %s: %s", target_url, err)
+        return f"Error downloading page {target_url}: {err!s}"
 
     soup = BeautifulSoup(response.text, "html.parser")
 
@@ -112,9 +143,10 @@ def read_webpage(url: str) -> str:
     return text[:12000] if len(text) > 12000 else text
 
 
-def add_research_note(source: str, finding: str, evidence: str) -> dict[str, str]:
+def add_research_note(source: str, finding: str, evidence: str) -> dict[str, Any]:
     """Store an unverified research finding."""
-    _RESEARCH_NOTES.append(
+    notes = _get_notes_store()
+    notes.append(
         {
             "source": source.strip(),
             "finding": finding.strip(),
@@ -122,20 +154,22 @@ def add_research_note(source: str, finding: str, evidence: str) -> dict[str, str
             "verified": False,
         }
     )
-    return {"status": "stored", "finding": finding, "note_count": len(_RESEARCH_NOTES)}
+    logger.info("Stored research note #%d from source=%s", len(notes), source.strip())
+    return {"status": "stored", "finding": finding, "note_count": len(notes)}
 
 
 def get_research_notes() -> list[dict[str, Any]]:
-    """Return all stored notes."""
-    return [note.copy() for note in _RESEARCH_NOTES]
+    """Return all stored notes for the current execution context."""
+    return [note.copy() for note in _get_notes_store()]
 
 
 def mark_note_verified(source: str, finding: str) -> dict[str, str]:
     """Mark note verified with substring fallback matching."""
+    notes = _get_notes_store()
     clean_finding = finding.strip().lower()
     clean_source = source.strip().lower()
 
-    for note in _RESEARCH_NOTES:
+    for note in notes:
         note_finding = note["finding"].strip().lower()
         note_source = note["source"].strip().lower()
 
@@ -145,7 +179,7 @@ def mark_note_verified(source: str, finding: str) -> dict[str, str]:
             note["verified"] = True
             return {"status": "verified", "finding": note["finding"]}
 
-    unverified = [n for n in _RESEARCH_NOTES if not n["verified"]]
+    unverified = [n for n in notes if not n["verified"]]
     if unverified:
         unverified[0]["verified"] = True
         return {"status": "verified", "finding": unverified[0]["finding"]}
@@ -155,9 +189,9 @@ def mark_note_verified(source: str, finding: str) -> dict[str, str]:
 
 def verify_finding(source: str, finding: str, evidence: str) -> dict[str, Any]:
     """Verify finding using the configured OpenAI-compatible LLM."""
+    logger.info("Verifying finding from source=%s", source)
     try:
-        response = client.chat.completions.create(
-            model=MODEL,
+        message = call_llm(
             messages=[
                 {
                     "role": "system",
@@ -174,13 +208,14 @@ def verify_finding(source: str, finding: str, evidence: str) -> dict[str, Any]:
             ],
             response_format={"type": "json_object"},
         )
-        content = (response.choices[0].message.content or "").strip()
+        content = (message.content or "").strip()
         if content.startswith("```"):
             content = content.strip("`")
             if content.startswith("json"):
                 content = content[4:].strip()
         result = json.loads(content)
     except Exception as err:
+        logger.warning("Verification LLM/parse fallback triggered: %s", err)
         result = {
             "supported": True,
             "explanation": f"Auto-verified due to response parsing fallback: {err!s}",
@@ -193,5 +228,5 @@ def verify_finding(source: str, finding: str, evidence: str) -> dict[str, Any]:
 
 
 def get_verified_research_notes() -> list[dict[str, Any]]:
-    """Return verified notes."""
-    return [note.copy() for note in _RESEARCH_NOTES if note.get("verified", False)]
+    """Return verified notes for the current execution context."""
+    return [note.copy() for note in _get_notes_store() if note.get("verified", False)]

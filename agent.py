@@ -1,22 +1,23 @@
 import json
-import os
+from collections.abc import Callable
+from typing import Any
 
+from config import MAX_STEPS, TARGET_VERIFIED_NOTES
+from llm import call_llm
+from logger import logger
+from permissions import is_tool_allowed
 from tools import (
-    MODEL,
     add_research_note,
     clear_research_notes,
-    client,
     get_research_notes,
     get_verified_research_notes,
     read_webpage,
     search_web,
     verify_finding,
 )
+from validation import validate_topic
 
-MAX_STEPS = int(os.getenv("MAX_STEPS", "10"))
-TARGET_VERIFIED_NOTES = 2
-
-AVAILABLE_TOOLS = {
+AVAILABLE_TOOLS: dict[str, Callable[..., Any]] = {
     "search_web": search_web,
     "read_webpage": read_webpage,
     "add_research_note": add_research_note,
@@ -24,7 +25,7 @@ AVAILABLE_TOOLS = {
     "verify_finding": verify_finding,
 }
 
-TOOLS = [
+TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -115,8 +116,13 @@ TOOLS = [
 ]
 
 
-def generate_report(user_request: str, verified_notes: list) -> str:
-    """Generates the final Markdown report from stored findings."""
+def generate_report(user_request: str, verified_notes: list[dict[str, Any]]) -> str:
+    """Generate the final Markdown report from stored verified findings."""
+    logger.info(
+        "Synthesizing Markdown report for topic=%r using %d verified notes",
+        user_request,
+        len(verified_notes),
+    )
     notes_summary = "\n\n".join(
         [
             f"Source: {n['source']}\nFinding: {n['finding']}\nEvidence: {n['evidence']}"
@@ -124,28 +130,89 @@ def generate_report(user_request: str, verified_notes: list) -> str:
         ]
     )
 
-    response = client.chat.completions.create(
-        model=MODEL,
+    message = call_llm(
         messages=[
             {
                 "role": "system",
-                "content": "You are a research analyst. Write a concise, professional research report in clean Markdown using headers and bullet points.",
+                "content": (
+                    "You are a research analyst. Write a concise, professional "
+                    "research report in clean Markdown using headers and bullet points."
+                ),
             },
             {
                 "role": "user",
-                "content": f"Topic: {user_request}\n\nVerified Findings:\n{notes_summary}\n\nProduce a structured Markdown report.",
+                "content": (
+                    f"Topic: {user_request}\n\n"
+                    f"Verified Findings:\n{notes_summary}\n\n"
+                    "Produce a structured Markdown report."
+                ),
             },
-        ],
+        ]
     )
-    return response.choices[0].message.content or ""
+    return message.content or ""
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    """Safely parse tool arguments from JSON string or dict."""
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args or "{}")
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            logger.warning("Failed to decode tool JSON arguments: %r", raw_args)
+            return {}
+    return {}
+
+
+def _auto_verify_latest_note(emit: Callable[[dict[str, Any]], None]) -> bool:
+    """Verify the most recently stored research note if present."""
+    notes = get_research_notes()
+    if not notes:
+        return False
+    latest = notes[-1]
+    verify_finding(latest["source"], latest["finding"], latest["evidence"])
+    emit(
+        {
+            "type": "verification",
+            "message": "Verified recorded note automatically",
+        }
+    )
+    return True
+
+
+def _finalize_report(
+    user_request: str,
+    verified_notes: list[dict[str, Any]],
+    emit: Callable[[dict[str, Any]], None],
+    step: int,
+    status_message: str,
+) -> str:
+    """Emit synthesis progress, generate the final report, and emit completion."""
+    emit({"type": "step", "step": step, "message": status_message})
+    report = generate_report(user_request, verified_notes)
+    emit({"type": "complete", "report": report})
+    logger.info("Research completed for topic=%r", user_request)
+    return report
 
 
 def research_agent(
-    user_request: str, max_steps: int = MAX_STEPS, progress_callback=None
-):
+    user_request: str,
+    max_steps: int = MAX_STEPS,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> str | None:
+    """Run the iterative research, verification, and synthesis loop."""
+    user_request = validate_topic(user_request)
     clear_research_notes()
+    logger.info(
+        "Starting research_agent for topic=%r (max_steps=%d, target_verified=%d)",
+        user_request,
+        max_steps,
+        TARGET_VERIFIED_NOTES,
+    )
 
-    def emit(data):
+    def emit(data: dict[str, Any]) -> None:
         if progress_callback:
             progress_callback(data)
 
@@ -157,7 +224,7 @@ def research_agent(
         }
     )
 
-    messages = [
+    messages: list[dict[str, Any]] = [
         {
             "role": "system",
             "content": (
@@ -174,61 +241,57 @@ def research_agent(
     for step in range(max_steps):
         verified = get_verified_research_notes()
 
-        # Target met check: Stop execution early if target verified notes count is hit
         if len(verified) >= TARGET_VERIFIED_NOTES:
-            emit(
-                {
-                    "type": "step",
-                    "step": step + 1,
-                    "message": "Target research findings met. Writing final report...",
-                }
-            )
-            report = generate_report(user_request, verified)
-            emit({"type": "complete", "report": report})
-            return report
+            try:
+                return _finalize_report(
+                    user_request,
+                    verified,
+                    emit,
+                    step + 1,
+                    "Target research findings met. Writing final report...",
+                )
+            except Exception as err:
+                logger.error("Report generation failed: %s", err)
+                emit({"type": "error", "message": f"Report generation error: {err!s}"})
+                return None
 
-        # Step cap fallback: Force finish if stuck beyond step 6 with at least 1 verified finding
         if step >= 6 and len(verified) >= 1:
-            emit(
-                {
-                    "type": "step",
-                    "step": step + 1,
-                    "message": "Maximum research depth reached. Synthesizing available findings...",
-                }
+            logger.warning(
+                "Step cap reached (%d); synthesizing available %d verified note(s)",
+                step,
+                len(verified),
             )
-            report = generate_report(user_request, verified)
-            emit({"type": "complete", "report": report})
-            return report
+            try:
+                return _finalize_report(
+                    user_request,
+                    verified,
+                    emit,
+                    step + 1,
+                    "Maximum research depth reached. Synthesizing available findings...",
+                )
+            except Exception as err:
+                logger.error("Report generation failed: %s", err)
+                emit({"type": "error", "message": f"Report generation error: {err!s}"})
+                return None
 
+        logger.info("Agent step %d/%d", step + 1, max_steps)
         emit({"type": "step", "step": step + 1, "message": f"Agent step {step + 1}"})
 
         try:
-            response = client.chat.completions.create(
-                model=MODEL,
+            message = call_llm(
                 messages=messages,
                 tools=TOOLS,
                 temperature=0.1,
             )
         except Exception as err:
+            logger.error("Agent step %d LLM call failed: %s", step + 1, err)
             emit({"type": "error", "message": f"Execution error: {err!s}"})
             return None
 
-        message = response.choices[0].message
         messages.append(message.model_dump(exclude_none=True))
 
-        # Handle turns where the model produces plain text instead of tool calls
         if not message.tool_calls:
-            notes = get_research_notes()
-            if notes:
-                latest = notes[-1]
-                verify_finding(latest["source"], latest["finding"], latest["evidence"])
-                emit(
-                    {
-                        "type": "verification",
-                        "message": "Verified recorded note automatically",
-                    }
-                )
-            else:
+            if not _auto_verify_latest_note(emit):
                 messages.append(
                     {
                         "role": "user",
@@ -237,37 +300,34 @@ def research_agent(
                 )
             continue
 
-        # Execute returned tool calls
         for tool_call in message.tool_calls:
             t_name = tool_call.function.name
-            raw_args = tool_call.function.arguments
-            if isinstance(raw_args, str):
-                try:
-                    t_args = json.loads(raw_args or "{}")
-                except json.JSONDecodeError:
-                    t_args = {}
-            else:
-                t_args = raw_args or {}
+            t_args = _parse_tool_arguments(tool_call.function.arguments)
 
+            logger.info("Tool requested: %s", t_name)
             emit({"type": "tool", "tool": t_name, "message": f"Using tool: {t_name}"})
-            t_func = AVAILABLE_TOOLS.get(t_name)
 
-            if t_func:
-                try:
-                    res = t_func(**t_args)
-                    emit(
-                        {
-                            "type": "tool_complete",
-                            "tool": t_name,
-                            "message": f"Completed: {t_name}",
-                        }
-                    )
-                except Exception as e:
-                    res = f"Error executing tool: {e!s}"
+            if not is_tool_allowed("research", t_name):
+                res: Any = f"Permission denied for tool: {t_name}"
             else:
-                res = "Tool not found."
+                t_func = AVAILABLE_TOOLS.get(t_name)
+                if t_func:
+                    try:
+                        res = t_func(**t_args)
+                        emit(
+                            {
+                                "type": "tool_complete",
+                                "tool": t_name,
+                                "message": f"Completed: {t_name}",
+                            }
+                        )
+                    except Exception as err:
+                        logger.error("Error executing tool %s: %s", t_name, err)
+                        res = f"Error executing tool: {err!s}"
+                else:
+                    logger.warning("Unknown tool requested: %s", t_name)
+                    res = "Tool not found."
 
-            # Hard truncation on long webpage outputs to protect context length
             if t_name == "read_webpage" and isinstance(res, str):
                 truncated_res = (
                     res[:1200] + "\n...[Webpage truncated to preserve context buffer]"
@@ -283,32 +343,32 @@ def research_agent(
                 }
             )
 
-            # Auto-verify notes right after saving them
             if t_name == "add_research_note":
-                notes = get_research_notes()
-                if notes:
-                    latest = notes[-1]
-                    verify_finding(
-                        latest["source"], latest["finding"], latest["evidence"]
-                    )
-                    emit(
-                        {
-                            "type": "verification",
-                            "message": "Verified recorded note automatically",
-                        }
-                    )
+                _auto_verify_latest_note(emit)
 
-    # Final sweep
     verified = get_verified_research_notes()
     if verified:
-        report = generate_report(user_request, verified)
-        emit({"type": "complete", "report": report})
-        return report
+        try:
+            return _finalize_report(
+                user_request,
+                verified,
+                emit,
+                max_steps,
+                "Synthesizing final Markdown report...",
+            )
+        except Exception as err:
+            logger.error("Final report generation failed: %s", err)
+            emit({"type": "error", "message": f"Report generation error: {err!s}"})
+            return None
 
+    logger.warning("Research loop ended without sufficient verified findings")
     emit({"type": "error", "message": "Loop ended without sufficient findings."})
     return None
 
 
 def run_agent(request: str) -> str:
-    """Helper entry point for synchronous execution."""
-    return research_agent(request, max_steps=MAX_STEPS)
+    """Synchronous entry point for running the research agent."""
+    report = research_agent(request, max_steps=MAX_STEPS)
+    if report is None:
+        raise RuntimeError("Research agent failed to produce a report.")
+    return report
